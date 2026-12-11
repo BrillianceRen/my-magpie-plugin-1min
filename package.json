@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-1min",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "magpie / OpenCode provider plugin: 1min.AI through its OpenAI-compatible API, with the daily check-in and credits",
   "type": "module",
   "main": "./index.mjs",

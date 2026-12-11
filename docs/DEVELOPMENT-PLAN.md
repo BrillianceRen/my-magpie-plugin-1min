@@ -10,7 +10,7 @@
 
 分发方式只有一种：插件放在 GitHub 仓库 `BrillianceRen/my-magpie-plugin-1min`，用 `magpie plugin add github:BrillianceRen/my-magpie-plugin-1min` 安装，不发布到 npm。
 
-**进度（2026-12-11）。** 0.2.0 已经推送到 GitHub，并按仓库地址装进了这台电脑的 magpie。之后按本方案做了一轮修改，版本号改为 0.3.0，已经推送到 GitHub。之后又改了一次浏览器登录（提交 `9415e70`），这一次提交还在本地，没有推送；推送到 `main` 之后，magpie 会显示有更新。
+**进度（2026-12-11）。** 0.2.0 已经推送到 GitHub，并按仓库地址装进了这台电脑的 magpie。之后按本方案做了一轮修改，版本号改为 0.3.0，已经推送到 GitHub。之后又改了一次浏览器登录（提交 `9415e70`，版本号改为 0.3.1），这些提交还在本地，没有推送；推送到 `main` 之后，magpie 会显示有更新。
 
 | 里程碑 | 状态 |
 | --- | --- |
