@@ -52,7 +52,7 @@ test("toModel 给 provider.models 钩子的形状", () => {
     name: "GPT-5.5",
     api: { id: "gpt-5.5", npm: NPM, url: BASE },
     limit: { context: 400000, output: 32768 },
-    capabilities: { reasoning: true, input: { text: true, image: false }, output: { text: true } },
+    capabilities: { reasoning: true, toolcall: true, attachment: false, input: { text: true, image: false }, output: { text: true } },
     temperature: false,
     free: true,
   })
@@ -83,8 +83,12 @@ test("不支持工具的模型带标记", () => {
   for (const shape of ["hook", "config"]) {
     const m = toModel("gpt-6-astra", { name: "GPT-6 Astra" }, shape)
     assert.equal(m.tag, NO_TOOLS_TAG)
-    if (shape === "hook") assert.equal(m.api.id, "gpt-6-astra")
-    else assert.equal(m.tool_call, false)
+    if (shape === "hook") {
+      assert.equal(m.api.id, "gpt-6-astra")
+      // 登录之后 magpie 用的是这一份，要明确写出它不支持工具和附件。
+      assert.equal(m.capabilities.toolcall, false)
+      assert.equal(m.capabilities.attachment, false)
+    } else assert.equal(m.tool_call, false)
   }
 })
 

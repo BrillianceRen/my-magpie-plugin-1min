@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { WebError, createAccount, nextPacificMidnight, parseCredit, parseStatistics, parseUser, tokenOf } from "../lib/account.mjs"
+import { WebError, createAccount, nextPacificMidnight, parseApiKeys, parseCredit, parseStatistics, parseUser, tokenOf } from "../lib/account.mjs"
 
 // 一段假的 JWT：只有中间那段是要读的。
 const b64 = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url")
@@ -142,4 +142,20 @@ test("live：令牌过期时换新再读一次；换不到就抛出", async () =
   await assert.rejects(dead.a.live(T), (e) => e.status === 401)
   const silent = harness((url) => (url.endsWith("/auth/refresh") ? json({ user: {} }) : json({}, 401)))
   await assert.rejects(silent.a.live(T), /没有换给新的/)
+})
+
+test("live：令牌被撤销时不去换新", async () => {
+  const { a, calls } = harness(() => json({ errorCode: "TOKEN_REVOKED", message: "Token revoked" }, 401))
+  await assert.rejects(a.live(T), (e) => e instanceof WebError && e.status === 401 && e.code === "TOKEN_REVOKED")
+  assert.equal(calls.length, 1)
+})
+
+test("parseApiKeys 和 apiKeys", async () => {
+  assert.deepEqual(parseApiKeys({ apiKeyList: [{ key: "k1", status: "ACTIVE" }, { key: "", status: "ACTIVE" }, "x", null] }), [{ key: "k1", status: "ACTIVE" }])
+  assert.deepEqual(parseApiKeys({}), [])
+  assert.deepEqual(parseApiKeys(null), [])
+  const { a, calls } = harness((url) => (url.endsWith("/api/teams/t1/keys") ? json({ apiKeyList: [{ key: "k1", status: "ACTIVE" }] }) : json({}, 500)))
+  assert.deepEqual(await a.apiKeys(T, "t1"), [{ key: "k1", status: "ACTIVE" }])
+  assert.equal(calls[0].url, "https://api.1min.ai/api/teams/t1/keys")
+  assert.equal(calls[0].init.headers["x-auth-token"], `Bearer ${T}`)
 })

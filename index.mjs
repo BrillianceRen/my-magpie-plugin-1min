@@ -3,8 +3,9 @@
 // 入口模块导出的每个函数都会被 magpie 当成插件调用，所以这里只导出默认的插件函数；
 // 给测试用的纯函数放在 _internal 上。
 import { WebError, createAccount, formatNumber, nextPacificMidnight, tokenOf, usageOf } from "./lib/account.mjs"
+import { startBrowserLogin } from "./lib/browser-login.mjs"
 import { createDiscovery, deadline, fingerprint } from "./lib/discover.mjs"
-import { BASE, NAME, NPM, PROVIDER, SITE, buildModels, outputLimit, staticModels } from "./lib/models.mjs"
+import { BASE, NAME, NPM, PROVIDER, SITE, buildModels, infoOf, outputLimit, staticModels } from "./lib/models.mjs"
 import { fixRefusal, prepareRequest } from "./lib/request.mjs"
 import { rulesFor } from "./lib/rules.mjs"
 
@@ -76,7 +77,7 @@ async function retrying(run, signal, tries = 3) {
   }
 }
 
-export const _internal = { rulesFor, prepareRequest, fixRefusal, buildModels, staticModels, usageOf, tokenOf }
+export const _internal = { rulesFor, prepareRequest, fixRefusal, buildModels, staticModels, usageOf, tokenOf, startBrowserLogin }
 
 // 登录时 magpie 依次问的问题。每个提问都有本语言和其他语言的说法（messages）。
 const KEY_PROMPT = {
@@ -137,26 +138,86 @@ export default async function OneMinPlugin(input) {
   // 再写回 magpie；写不回去时，这一次运行里用的还是新的。
   const renewed = new Map()
 
+  // 见过的、带着网页登录令牌的账号，按见到的顺序记下它们各自的 getAuth。
+  // 只读工具 credits 不知道 agent 问的是哪个账号，就按这个顺序逐个去读。
+  const seen = new Map()
+
   async function webAuth(getAuth) {
     const auth = await getAuth()
     if (auth?.type !== "api" || typeof auth.key !== "string" || !auth.key) return { auth, token: null }
-    const token = renewed.get(fingerprint(auth.key)) ?? tokenOf(auth.metadata?.webToken)
+    const slot = fingerprint(auth.key)
+    if (tokenOf(auth.metadata?.webToken) && !seen.has(slot)) seen.set(slot, getAuth)
+    const token = renewed.get(slot) ?? tokenOf(auth.metadata?.webToken)
     return { auth, token }
   }
 
   async function keepToken(auth, token) {
-    renewed.set(fingerprint(auth.key), token)
+    const slot = fingerprint(auth.key)
+    renewed.set(slot, token)
     const id = magpie?.account?.(PROVIDER)
     if (typeof id !== "string" || !id || typeof input?.client?.auth?.set !== "function") return
+    // 保存时以 magpie 里现在的登录信息为准，只换令牌这一项，别把别的进程刚写的内容盖掉。
+    const save = (stored) =>
+      input.client.auth.set({ path: { id }, body: { ...(stored ?? auth), metadata: { ...(stored ?? auth).metadata, webToken: token } } })
+    // magpie 可能同时跑着两个插件进程。拿着这个账号的锁再写，两个进程不会同时换新；
+    // 进到锁里时别的进程已经换过了，就用它换来的那个。
+    const lock = input?.client?.auth?.lock
+    if (typeof lock === "function") {
+      let ran = false
+      try {
+        await lock({ path: { id } }, async (stored) => {
+          ran = true
+          const theirs = tokenOf(stored?.metadata?.webToken)
+          if (theirs && theirs !== tokenOf(auth.metadata?.webToken)) {
+            renewed.set(slot, theirs)
+            return
+          }
+          await save(stored)
+        })
+      } catch {
+        // 锁不可用时按下面的办法直接保存。
+      }
+      if (ran) return
+    }
     try {
-      await input.client.auth.set({ path: { id }, body: { ...auth, metadata: { ...auth.metadata, webToken: token } } })
+      await save()
     } catch {
       // 下次用到时再试。
     }
   }
 
+  // 账号卡片上的按钮。只有 magpie 说自己会显示按钮（input.magpie.cardActions）时才列出来，
+  // 旧版 magpie 和 OpenCode 没有这一项。
+  const CONSOLE_ACTION = {
+    id: "open-1min",
+    label: "打开 1min.AI 的免费积分页",
+    labels: { "zh-TW": "開啟 1min.AI 的免費積分頁", ja: "1min.AI の無料クレジットページを開く", de: "Seite mit freien Credits bei 1min.AI öffnen" },
+    url: `${APP}/free-credits`,
+  }
+  const withActions = (result) => (magpie?.cardActions ? { ...result, actions: [CONSOLE_ACTION] } : result)
+
+  // readCredits 读一个账号的积分余额、套餐和累计领到的每日登录积分。读不到时返回 error。
+  // 只读：不花积分，也不触发签到。
+  async function readCredits(getAuth, { signal } = {}) {
+    const { auth, token } = await webAuth(getAuth)
+    if (!token) return { error: "这个账号只用了 API key，读不到积分。在 magpie 里用「浏览器登录」或「API key + 网页登录令牌」重新登录之后才能读" }
+    try {
+      const live = await account.live(token, { signal })
+      if (live.renewed) await keepToken(auth, live.token)
+      const stats = await account.statistics(live.token, live.user.teamId, { signal }).catch(() => null)
+      return { plan: live.user.plan, credit: live.user.credit, dailyLoginCredit: stats?.daily ?? null, email: live.user.email }
+    } catch (e) {
+      if (signal?.aborted) throw e
+      return { error: failure(e, "读不到积分") }
+    }
+  }
+
   function failure(e, what) {
-    if (e instanceof WebError && e.status === 401) return `${what}：网页登录令牌已失效。重新登录并选「API key + 网页登录令牌」，填一个新的（API key 不受影响）`
+    if (e instanceof WebError && e.status === 401) {
+      // 两种 401 的原因不同：被撤销是在别处又登录过，失效是令牌过期后换不到新的。
+      const why = e.code === "TOKEN_REVOKED" ? "1min 每次登录都会让之前的登录失效，你可能在浏览器里又登录过一次" : "令牌过期后没有换到新的"
+      return `${what}：网页登录令牌已失效（${why}）。在 magpie 的「插件」页点 1min 的「登录」重新登录；API key 不受影响，模型照常可用`
+    }
     return `${what}：${e?.message ?? e}`
   }
 
@@ -246,8 +307,31 @@ export default async function OneMinPlugin(input) {
       provider: PROVIDER,
       options: OPTIONS,
 
-      // 两种登录方式，在 magpie 里是两个按钮。每一种问到的都必填，没有可以留空的提问。
+      // 三种登录方式，在 magpie 里是三个按钮。
       methods: [
+        {
+          type: "api",
+          keyless: true,
+          label: "浏览器登录（推荐：在弹出的浏览器里登录一次）",
+          // 这个方式不需要用户填写任何内容：令牌和 API key 都由插件从浏览器里取回。
+          prompts: [],
+          async authorize(_inputs, { signal } = {}) {
+            const r = await _internal.startBrowserLogin({
+              signal,
+              log: (message) => log("info", message),
+              // 拿到令牌后读出账号里能用的 API key。返回 null 表示还没有 key：
+              // 浏览器会被带到创建 key 的页面，等用户创建之后再读一次。
+              accept: async (token) => {
+                const live = await account.live(token)
+                const keys = await account.apiKeys(live.token, live.user.teamId).catch(() => [])
+                return keys.find((k) => k.status === "ACTIVE")?.key ?? null
+              },
+            })
+            if (!r.ok) return { type: "failed", error: r.error }
+            // 取回的 key 和令牌照常核对一遍。
+            return authorize({ apiKey: r.key, webToken: r.token }, { signal })
+          },
+        },
         {
           type: "api",
           label: "API key + 网页登录令牌（签到、显示积分）",
@@ -265,17 +349,23 @@ export default async function OneMinPlugin(input) {
       // magpie 的钩子：账号还剩多少积分。只有网页登录令牌读得到。
       async usage(getAuth, provider, { signal } = {}) {
         const { auth, token } = await webAuth(getAuth)
-        if (!token) return { error: "这个账号只用了 API key：重新登录并选「API key + 网页登录令牌」，才能显示积分和签到", windows: [] }
+        if (!token) {
+          return withActions({
+            error: "这个账号只用了 API key：重新登录并选「API key + 网页登录令牌」或「浏览器登录」，才能显示积分和签到",
+            signIn: "kept",
+            windows: [],
+          })
+        }
         try {
           const live = await account.live(token, { signal })
           if (live.renewed) await keepToken(auth, live.token)
           const stats = await account.statistics(live.token, live.user.teamId, { signal }).catch(() => null)
-          return usageOf(live.user, stats)
+          return withActions(usageOf(live.user, stats))
         } catch (e) {
           if (signal?.aborted) throw e
-          const expired = e instanceof WebError && e.status === 401
-          // 令牌失效不影响 API key：模型照常可用，所以是 kept 而不是 expired。
-          return { error: failure(e, "读不到积分"), ...(expired ? { signIn: "kept" } : {}), windows: [] }
+          // 读不到积分的原因都在网页登录令牌这一边，API key 不受影响，模型照常可用：
+          // 所以一律是 kept，magpie 不会因为这段报错把账号停掉。
+          return { error: failure(e, "读不到积分"), signIn: "kept", windows: [] }
         }
       },
 
@@ -306,6 +396,12 @@ export default async function OneMinPlugin(input) {
         }
       },
 
+      // magpie 的钩子：用户点击账号卡片上的按钮。这里只有一个按钮，打开 1min.AI 的免费积分页。
+      async action(getAuth, provider, { id } = {}) {
+        if (id === CONSOLE_ACTION.id) return { url: CONSOLE_ACTION.url }
+        throw new Error(`1min 插件没有「${id}」这个操作`)
+      },
+
       async loader(getAuth) {
         const auth = await getAuth()
         if (auth?.type !== "api" || typeof auth.key !== "string" || !auth.key) return {}
@@ -319,7 +415,8 @@ export default async function OneMinPlugin(input) {
             const prep = prepareRequest(text, {
               safe: opts.safe,
               trim: opts.trim,
-              maxOutput: (id) => outputLimit(id, discovery.info(id) ?? {}),
+              // 先看实时的公开目录，拿不到时退到内置快照，和列出来的模型保持同一个上限。
+              maxOutput: (id) => outputLimit(id, infoOf(id, discovery.catalog())),
             })
             if (!prep.ok) {
               log("warn", prep.error.error.message)
@@ -352,6 +449,32 @@ export default async function OneMinPlugin(input) {
         }
         const known = catalog.status === "fulfilled" ? catalog.value : discovery.catalog()
         return buildModels(list.value, known, { hideNoTools: option("hide-no-tools") })
+      },
+    },
+
+    // 给 agent 的工具。magpie 把它提供给每个 agent，名字是 <插件短名>_credits。
+    tool: {
+      credits: {
+        description:
+          "查询已登录的 1min.AI 账号还剩多少积分、是什么套餐、累计领到了多少每日登录积分。只读：不消耗积分、不触发签到、不发模型请求。",
+        args: { type: "object", properties: {}, required: [], additionalProperties: false },
+        async execute(_args, ctx = {}) {
+          const accounts = [...seen.values()]
+          if (accounts.length === 0) {
+            return {
+              ok: false,
+              error: "还没有读到带着网页登录令牌的 1min.AI 账号。在 magpie 里用「浏览器登录」或「API key + 网页登录令牌」登录，等账号的用量刷新一次之后再问",
+            }
+          }
+          const out = []
+          for (const getAuth of accounts) {
+            const name = (await getAuth())?.metadata?.email ?? ""
+            const r = await readCredits(getAuth, { signal: ctx.abort })
+            out.push(r.error ? { ok: false, account: name, error: r.error } : { ok: true, account: name, plan: r.plan, credit: r.credit, dailyLoginCredit: r.dailyLoginCredit })
+          }
+          // 只有一个账号时直接给它的结果，多个账号时按账号列出。
+          return out.length === 1 ? out[0] : { accounts: out }
+        },
       },
     },
   }
